@@ -6,6 +6,7 @@ import Network
 
 final class PairingGuestController: NSObject {
     var onChange: ((PairingFlowModel?) -> Void)?       // main thread
+    var onPaired: ((String) -> Void)?                  // main thread: the name of the Mac just paired
     private var flow = PairingFlowModel(role: .guest)
     private var browser: NWBrowser?
     private var guest: PairingGuest?
@@ -51,9 +52,15 @@ final class PairingGuestController: NSObject {
     }
 
     private func pair(with endpoint: NWEndpoint, generation: Int) {
-        let guest = PairingGuest(endpoint: endpoint, callbackQueue: .main)
+        // Each Mac's key is kept under that Mac's name, so pairing with a second Mac leaves the first one paired.
+        var name: String?
+        if case .service(let service, _, _, _) = endpoint { name = service }
+        let guest = PairingGuest(endpoint: endpoint, keyURL: name.map { PairingKey.url(forMac: $0) } ?? PairingKey.defaultURL, callbackQueue: .main)
         guest.onCode = { [weak self] code in self?.flow.codeShown(code); self?.publish() }
-        guest.onFinished = { [weak self] outcome in self?.finish(outcome, generation: generation) }
+        guest.onFinished = { [weak self] outcome in
+            self?.finish(outcome, generation: generation)
+            if outcome == .paired, let name { self?.onPaired?(name) }
+        }
         self.guest = guest
         guest.start()
     }

@@ -17,6 +17,7 @@ Usage: tbdisplay-client [options]
   --any-interface     Allow any interface, including Wi-Fi (not recommended)
   --windowed          Show in a normal window for testing
   --screen N          Which iMac screen to use (default 0, the main screen)
+  (Paired with two Macs? Control-Option-Command-M shows the other one.)
   --input             Send this Mac's keyboard and mouse to the MacBook (the MacBook must allow it in its menu bar item).
                       Esc and Q then go to the MacBook. Quit with Control-Option-Command-Q.
 
@@ -69,6 +70,7 @@ final class VideoView: NSView {
     private let statusLabel = NSTextField(labelWithString: "")
     var onQuit: (() -> Void)?
     var onInput: ((InputEvent) -> Void)?   // set only when --input is on
+    var onSwitchMac: (() -> Void)?         // Control-Option-Command-M: show the other Mac
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -153,8 +155,10 @@ final class VideoView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if onInput != nil {
-            let chord: NSEvent.ModifierFlags = [.control, .option, .command]
+        let chord: NSEvent.ModifierFlags = [.control, .option, .command]
+        if event.modifierFlags.isSuperset(of: chord), event.charactersIgnoringModifiers?.lowercased() == "m" {
+            onSwitchMac?()
+        } else if onInput != nil {
             if event.modifierFlags.isSuperset(of: chord), event.charactersIgnoringModifiers?.lowercased() == "q" {
                 onQuit?()
             } else {
@@ -224,6 +228,7 @@ final class Client {
     private let view: VideoView
     private let queue = DispatchQueue(label: "tbdisplay.client", qos: .userInteractive)
     var onModel: ((ClientModel) -> Void)?      // called on the main thread whenever the model changes
+    var onMacs: (([String], String?) -> Void)? // main thread: the Macs known by name, and the one shown or chosen
 
     // State on `queue`
     private var model = ClientModel()
@@ -238,6 +243,12 @@ final class Client {
     private var connection: NWConnection?
     private var key = Data()
     private var browser: NWBrowser?
+    private var found: [String: (result: NWBrowser.Result, interface: NWInterface?)] = [:]   // Macs the current search has found, by name
+    private var knownMacs = Set<String>()  // every Mac seen since the client started
+    private var currentMac: String?        // the Mac this connection is to (nil with --host)
+    private var currentKey: Data?          // the key that connection uses
+    private var avoidMac: String?          // the Mac whose last attempt was refused: another gets its turn
+    private var waitingForOtherMac = false // the Mac wanted has not appeared yet, and another is about to be shown instead
     private var format: CMVideoFormatDescription?
     private var awaitingKeyframe = true
     private var lastKeyframeRequest = Date.distantPast
@@ -330,7 +341,7 @@ final class Client {
         dog.resume()
         watchdog = dog
 
-        queue.async { self.connect() }
+        queue.async { self.publishMacs(); self.connect() }
     }
 
     /// With --input the iMac pointer is detached from the screen while connected, so its movement
@@ -359,8 +370,8 @@ final class Client {
     private func connect() {
         guard !ended else { return }
         // The pairing key is read each time, so copying it in while the client waits is enough.
-        guard let loaded = PairingKey.load() else {
-            log("No pairing key at \(PairingKey.defaultURL.path). Press Pair with MacBook... to pair.")
+        guard let loaded = PairingKey.load(forMac: nil) else {
+            log("No pairing key in \(PairingKey.defaultURL.deletingLastPathComponent().path). Press Pair with MacBook... to pair.")
             event(.keyMissing)
             queue.asyncAfter(deadline: .now() + 2) { [weak self] in if self?.connection == nil { self?.connect() } }
             return
@@ -378,6 +389,8 @@ final class Client {
             }
             let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host),
                                                port: NWEndpoint.Port(rawValue: options.port) ?? 47800)
+            currentMac = nil
+            currentKey = loaded
             open(endpoint, params: params)
         } else {
             browse()
@@ -389,36 +402,106 @@ final class Client {
         browseStartedAt = Date()
         log("Looking for the MacBook \(options.policy.summary)")
 
+        found = [:]
+        currentMac = nil
+        waitingForOtherMac = false
         let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: makeTCPParameters(key: key))
         browser.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self, self.connection == nil else { return }
+            guard let self, self.connection == nil, self.browser === browser else { return }
             let policy = self.options.policy
-            let match: (NWBrowser.Result, NWInterface?)?
-            if case .any = policy {
-                match = results.first.map { ($0, nil) }
-            } else {
-                match = results.lazy.compactMap { result -> (NWBrowser.Result, NWInterface?)? in
-                    guard let iface = result.interfaces.first(where: { policy.allows(interfaceName: $0.name, kind: interfaceKind($0.type)) }) else { return nil }
-                    return (result, iface)
-                }.first
-                if match == nil, !results.isEmpty {
-                    let seen = results.flatMap { $0.interfaces.map(\.name) }
-                    log("MacBook found on \(Set(seen).sorted().joined(separator: ", ")) but not \(policy.summary). Check the cable, or change Connect over on both Macs.")
+            var found: [String: (result: NWBrowser.Result, interface: NWInterface?)] = [:]
+            for result in results {
+                guard case .service(let name, _, _, _) = result.endpoint else { continue }
+                if case .any = policy {
+                    found[name] = (result, nil)
+                } else if let iface = result.interfaces.first(where: { policy.allows(interfaceName: $0.name, kind: interfaceKind($0.type)) }) {
+                    found[name] = (result, iface)
                 }
             }
-            guard let found = match else { return }
-            let (result, iface) = found
-            self.browser?.cancel()
-            self.browser = nil
-            let params = makeTCPParameters(key: key)
-            if let iface { params.requiredInterface = iface }
-            self.open(result.endpoint, params: params)
+            if found.isEmpty, !results.isEmpty {
+                let seen = results.flatMap { $0.interfaces.map(\.name) }
+                log("MacBook found on \(Set(seen).sorted().joined(separator: ", ")) but not \(policy.summary). Check the cable, or change Connect over on both Macs.")
+            }
+            self.found = found
+            self.knownMacs.formUnion(found.keys)
+            self.publishMacs()
+            self.chooseMac(mayWait: true)
         }
         browser.stateUpdateHandler = { state in
             if case .failed(let error) = state { log("Discovery failed: \(error)") }
         }
         browser.start(queue: queue)
         self.browser = browser
+    }
+
+    /// Connects to one of the Macs the search has found: the one chosen if it is there, else another.
+    private func chooseMac(mayWait: Bool) {
+        guard connection == nil, let browser else { return }
+        let available = found.keys.filter { PairingKey.load(forMac: $0) != nil }
+        guard !available.isEmpty else { return }
+        let preferred = Prefs.defaults.string(forKey: Prefs.selectedMac)
+        let wanted = avoidMac == nil ? preferred : nil
+        // Bonjour reports Macs one at a time. The Mac that is wanted (or, after a refusal, any other Mac) gets a
+        // moment to appear before the iMac settles for what is there.
+        let settled = avoidMac.map { avoid in available.contains { $0 != avoid } } ?? (wanted.map(available.contains) ?? true)
+        if !settled, mayWait, knownMacs.union(PairingKey.pairedMacs()).count > 1 {
+            guard !waitingForOtherMac else { return }
+            waitingForOtherMac = true
+            queue.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.browser === browser else { return }
+                self.chooseMac(mayWait: false)
+            }
+            return
+        }
+        guard let name = MacChoice.pick(available: available, preferred: preferred, avoid: avoidMac),
+              let match = found[name], let macKey = PairingKey.load(forMac: name) else { return }
+        if let preferred, preferred != name {
+            log("\(preferred) \(found[preferred] == nil ? "is not there" : "refused the connection"). Showing \(name).")
+        }
+        browser.cancel()
+        self.browser = nil
+        currentMac = name
+        currentKey = macKey
+        publishMacs()
+        let params = makeTCPParameters(key: macKey)
+        if let iface = match.interface { params.requiredInterface = iface }
+        open(match.result.endpoint, params: params)
+    }
+
+    /// Tells the window which Macs there are to choose from, and which one is shown or chosen.
+    private func publishMacs() {
+        let names = knownMacs.union(PairingKey.pairedMacs()).sorted()
+        let selected = currentMac ?? Prefs.defaults.string(forKey: Prefs.selectedMac)
+        DispatchQueue.main.async { self.onMacs?(names, selected) }
+    }
+
+    /// The person chose which Mac to show. It is saved, and the iMac goes to that Mac now.
+    func setMac(_ name: String) {
+        Prefs.defaults.set(name, forKey: Prefs.selectedMac)
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.connection != nil, self.currentMac == name { return }     // already showing it
+            log("Switching to \(name).")
+            self.ended = false
+            self.lastProgress = Date()
+            self.stallReported = false
+            if self.connection != nil { self.disconnected(nil) } else { self.connect() }
+            self.avoidMac = nil
+            self.publishMacs()
+        }
+    }
+
+    /// Control-Option-Command-M: the next Mac in name order.
+    func switchToNextMac() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let showing = self.currentMac ?? Prefs.defaults.string(forKey: Prefs.selectedMac)
+            guard let next = MacChoice.next(after: showing, in: Array(self.knownMacs.union(PairingKey.pairedMacs()))), next != showing else {
+                log("No other Mac to switch to.")
+                return
+            }
+            self.setMac(next)
+        }
     }
 
     private func open(_ endpoint: NWEndpoint, params: NWParameters) {
@@ -480,6 +563,7 @@ final class Client {
         cursorLogged = false
         event(lost ? .lost : .closed(hadData: gotServerData))
         captureMouse(false)
+        if !gotServerData { avoidMac = currentMac }     // refused: the other Mac, if there is one, gets the next attempt
         if gotServerData { lastProgress = Date(); stallReported = false }      // a link that was working starts a fresh wait
         gotServerData = false   // so the watchdog leaves the next attempt alone until it has data
         queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.connect() }
@@ -647,6 +731,13 @@ final class Client {
     private func markServerData() {
         guard !gotServerData else { return }
         gotServerData = true
+        avoidMac = nil
+        // A Mac reached with the key from before there could be two gets that key under its own name, so it is
+        // listed as paired and can be switched to when it is not in sight.
+        if let mac = currentMac, let macKey = currentKey, PairingKey.load(from: PairingKey.url(forMac: mac)) == nil {
+            try? PairingKey.store(macKey, at: PairingKey.url(forMac: mac))
+            publishMacs()
+        }
         lastProgress = Date()
         stallReported = false
         captureMouse(true)
@@ -726,6 +817,7 @@ reportWindow.extra = { MacBookProbe.run(policy: options.policy) }
 setupWindow?.onCheck = { reportWindow.show() }
 let pairingController = PairingGuestController()
 pairingController.onChange = { setupWindow?.pairing = $0 }
+pairingController.onPaired = { client.setMac($0) }        // the Mac just paired is the one to show
 if let setupWindow {
     setupWindow.onPairingAnswer = { pairingController.answer($0) }
     setupWindow.pairButton.target = pairingController
@@ -752,6 +844,16 @@ let quitItem = NSMenuItem(title: "Quit tbdisplay", action: #selector(NSApplicati
 // With --input, plain Command-Q belongs to the MacBook.
 if options.input { quitItem.keyEquivalentModifierMask = [.control, .option, .command] }
 appMenu.addItem(quitItem)
+final class MenuAction: NSObject {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+    @objc func fire() { run() }
+}
+let switchAction = MenuAction { client.switchToNextMac() }
+let switchItem = NSMenuItem(title: "Switch to Next Mac", action: #selector(MenuAction.fire), keyEquivalent: "m")
+switchItem.keyEquivalentModifierMask = [.control, .option, .command]
+switchItem.target = switchAction
+appMenu.addItem(switchItem)
 appItem.submenu = appMenu
 app.mainMenu = mainMenu
 
@@ -759,6 +861,9 @@ let client = Client(options: options, screen: screen, view: videoView)
 client.onModel = present
 setupWindow?.onReconnect = { client.reconnect() }
 setupWindow?.onModeChange = { client.setMode($0) }
+setupWindow?.onMacChange = { client.setMac($0) }
+client.onMacs = { setupWindow?.setMacs($0, selected: $1) }
+videoView.onSwitchMac = { client.switchToNextMac() }
 if options.input { videoView.onInput = { client.sendInput($0) } }
 client.start()
 

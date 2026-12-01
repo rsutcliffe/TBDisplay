@@ -34,4 +34,5 @@ final class SuiteTests: XCTestCase {
     func testChecklist() { run("Checklist", runChecklistTests) }
     func testRetro() { run("Retro", runRetroTests) }
     func testWakeOnLan() { run("WakeOnLan", runWakeOnLanTests) }
+    func testMacChoice() { run("MacChoice", runMacChoiceTests) }
 }

@@ -13,7 +13,7 @@ import Security
 let serviceType = "_tbdisplay._tcp"
 let defaultPort: UInt16 = 47800
 let protocolVersion: UInt32 = 6
-let appVersion = "1.12.1"      // shown in the windows and menus, so mismatched copies are easy to spot
+let appVersion = "1.13.0"      // shown in the windows and menus, so mismatched copies are easy to spot
 let maxMessageSize = 64 * 1024 * 1024
 let defaultInterfaceName = "bridge0" // Thunderbolt Bridge on macOS
 
@@ -140,6 +140,34 @@ enum PairingKey {
         if exists(at: url) { throw ProtocolError.badKeyFile }
         return try create(at: url)
     }
+
+    // MARK: A key for each Mac (the iMac can be paired with more than one)
+    // Each Mac's key is a file named after it in a "keys" folder beside the key file from before there could be
+    // two. That earlier file still serves any Mac with no file of its own, so nothing has to be paired again.
+
+    /// Where the key for the Mac of this name lives. The name is encoded, so it is always a plain file name.
+    static func url(forMac name: String, base: URL = defaultURL) -> URL {
+        let file = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "Mac"
+        return base.deletingLastPathComponent().appendingPathComponent("keys").appendingPathComponent(file)
+    }
+
+    /// The Macs this one has been paired with by name, in name order.
+    static func pairedMacs(base: URL = defaultURL) -> [String] {
+        let folder = base.deletingLastPathComponent().appendingPathComponent("keys")
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return files.filter { !$0.hasPrefix(".") && !$0.hasSuffix(".previous") }.compactMap(\.removingPercentEncoding).sorted()
+    }
+
+    /// The key for a Mac: its own, else the earlier key. With no name (a connection by address), the earlier key,
+    /// else the first paired Mac's.
+    static func load(forMac name: String?, base: URL = defaultURL) -> Data? {
+        if let name, let key = load(from: url(forMac: name, base: base)) { return key }
+        if let key = load(from: base) { return key }
+        guard name == nil, let first = pairedMacs(base: base).first else { return nil }
+        return load(from: url(forMac: first, base: base))
+    }
+
+    static func hasAny(base: URL = defaultURL) -> Bool { load(forMac: nil, base: base) != nil }
 }
 
 extension Data {
@@ -441,6 +469,7 @@ enum Prefs {
     static let updateCheckDisabled = "tbdisplay.updateCheckDisabled"   // the person turned automatic update checks off
     static let lastUpdateCheck = "tbdisplay.lastUpdateCheck"           // when the last successful check finished
     static let connectionMode = "tbdisplay.connectionMode"             // Thunderbolt, Wi-Fi or Ethernet
+    static let selectedMac = "tbdisplay.selectedMac"                   // the Mac the iMac shows when more than one is in reach
     static let wakeMAC = "tbdisplay.wakeMAC"                           // the iMac's Mac address, learned when it connects
     static let wakeInterface = "tbdisplay.wakeInterface"               // the interface it connected over (for example en5)
     static let wakeAutomatically = "tbdisplay.wakeAutomatically"       // wake the iMac when this MacBook starts or wakes (on unless false)

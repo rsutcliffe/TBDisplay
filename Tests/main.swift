@@ -24,6 +24,7 @@ runDiagnosticsRunnerTests()
 runChecklistTests()
 runRetroTests()
 runWakeOnLanTests()
+runMacChoiceTests()
 
 print(failures == 0 ? "All checks passed" : "\(failures) check(s) failed")
 exit(failures == 0 ? 0 : 1)

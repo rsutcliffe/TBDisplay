@@ -54,6 +54,14 @@ Copy `build/TBDisplay Client.app` to the iMac and open it. Open `build/TBDisplay
 
 `Package.swift` exposes the shared code and the unit tests, so you can open the folder in Xcode. The two apps themselves are built by `build.sh`. `Resources/make-icon.sh` regenerates the app icon.
 
+## Two Macs on one iMac
+
+The iMac can be paired with more than one Mac, for example one on each of its Thunderbolt ports. Pair each Mac the usual way: pairing with a second Mac leaves the first one paired. The two Macs must have different names (System Settings > General > About).
+
+- The iMac's window gains a **Show** pop-up listing the Macs it knows. Choose one and the iMac goes to it.
+- While a picture is on screen, Control-Option-Command-M switches to the next Mac.
+- The iMac remembers the Mac you chose. If that Mac is not there, or refuses, it shows the other one.
+
 ## Waking the iMac
 
 A sleeping iMac runs no TBDisplay, so the MacBook wakes it. Once an iMac has connected, the MacBook saves its Mac address and the interface it used. Choose **Wake iMac** in the MacBook's menu bar item, or leave **Wake iMac automatically** ticked and it is sent when TBDisplay starts and when the MacBook wakes (unless the iMac is already connected). The server log says what was sent and whether the iMac connected within 60 seconds.
@@ -63,7 +71,7 @@ A sleeping iMac runs no TBDisplay, so the MacBook wakes it. Once an iMac has con
 
 ## Where things are kept
 
-- Pairing key: `~/Library/Application Support/tbdisplay/pairing-key`, owner-only. A key replaced by pairing is kept beside it as `pairing-key.previous`.
+- Pairing key: `~/Library/Application Support/tbdisplay/pairing-key`, owner-only. On the iMac, each paired Mac's key is in `~/Library/Application Support/tbdisplay/keys/`, in a file named after that Mac, and a key replaced by pairing is kept beside it with `.previous` on the end. A `pairing-key` file from an earlier version, or one copied from the MacBook, still works for any Mac with no file of its own.
 - Saved position of the virtual display: `~/Library/Application Support/tbdisplay/layout.json`.
 - Logs: `~/Library/Logs/TBDisplay/server.log` and `client.log`, owner-only, up to 1 MB each with one older copy. "Show log" in the server menu and in the client window opens the folder.
 - Preferences (first-run flag, whether an iMac has ever connected, the iMac's Mac address for waking it): the apps' own defaults, under `local.tbdisplay.server` and `local.tbdisplay.client`.

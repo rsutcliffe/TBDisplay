@@ -10,7 +10,7 @@ enum ChecklistStateReader {
         var state = ChecklistState()
         state.screenRecording = CGPreflightScreenCaptureAccess()
         state.accessibility = AXIsProcessTrusted()
-        state.keyPresent = PairingKey.load() != nil
+        state.keyPresent = PairingKey.hasAny()
         state.everConnected = Prefs.defaults.bool(forKey: Prefs.everConnected)
         let bridge = DiagnosticsRunner.output(of: "/sbin/ifconfig", ["bridge0"], timeout: 3)
         switch Diagnostics.bridge(bridge).first?.level {

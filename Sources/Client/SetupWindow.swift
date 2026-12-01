@@ -14,11 +14,14 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     let autoUpdateBox = NSButton(checkboxWithTitle: "Check for updates automatically", target: nil, action: nil)
     private let updateLink = NSButton(title: "", target: nil, action: nil)      // "TBDisplay X is available", opens the release page
     private let modePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let macPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    private var macRow = NSStackView()
     let loginBox = NSButton(checkboxWithTitle: "Open at login", target: nil, action: nil)
     var onQuit: (() -> Void)?
     var onCheck: (() -> Void)?
     var onReconnect: (() -> Void)?
     var onModeChange: ((ConnectionMode) -> Void)?
+    var onMacChange: ((String) -> Void)?
     var onPairingAnswer: ((Bool) -> Void)?
     private let yesButton = NSButton(title: "Yes, it matches", target: nil, action: nil)
     private let noButton = NSButton(title: "No, they differ", target: nil, action: nil)
@@ -74,7 +77,14 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         let modeRow = NSStackView(views: [NSTextField(labelWithString: "Connect over:"), modePopUp])
         modeRow.orientation = .horizontal
         modeRow.spacing = 8
-        let stack = NSStackView(views: [title, status, codeLabel, answers, keyLine, version, updateLink, modeRow, loginBox, autoUpdateBox, buttons])
+        // Which Mac to show. Only there when there is a choice: with one Mac the window is as it always was.
+        macPopUp.target = self; macPopUp.action = #selector(macChosen)
+        macRow = NSStackView(views: [NSTextField(labelWithString: "Show:"), macPopUp,
+                                     NSTextField(labelWithString: "(Control-Option-Command-M switches)")])
+        macRow.orientation = .horizontal
+        macRow.spacing = 8
+        macRow.isHidden = true
+        let stack = NSStackView(views: [title, status, codeLabel, answers, keyLine, version, updateLink, modeRow, macRow, loginBox, autoUpdateBox, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
@@ -112,8 +122,18 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         yesButton.isHidden = !asking
         noButton.isHidden = !asking
         reconnectButton.isHidden = model.phase != .ended
-        keyLine.stringValue = PairingKey.load() == nil ? "Pairing key: not on this Mac" : "Pairing key: found"
+        keyLine.stringValue = !PairingKey.hasAny() ? "Pairing key: not on this Mac" : "Pairing key: found"
         refreshLoginBox()
+    }
+
+    /// The Macs there are to choose from, and the one shown or chosen.
+    func setMacs(_ names: [String], selected: String?) {
+        if macPopUp.itemTitles != names {
+            macPopUp.removeAllItems()
+            macPopUp.addItems(withTitles: names)
+        }
+        if let selected, names.contains(selected) { macPopUp.selectItem(withTitle: selected) }
+        macRow.isHidden = names.count < 2
     }
 
     private func refreshLoginBox() {
@@ -145,6 +165,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         let index = modePopUp.indexOfSelectedItem
         if ConnectionMode.allCases.indices.contains(index) { onModeChange?(ConnectionMode.allCases[index]) }
     }
+    @objc private func macChosen() { if let name = macPopUp.titleOfSelectedItem { onMacChange?(name) } }
     @objc private func toggleAutomaticUpdates() { UpdateController.shared.automaticChecks = (autoUpdateBox.state == .on) }
     @objc private func toggleLogin() { LoginItemControl.click(); refreshLoginBox() }
     @objc private func showLog() { LoginItemControl.revealLog(name: "client") }

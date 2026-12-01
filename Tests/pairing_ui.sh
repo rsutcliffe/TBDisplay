@@ -13,6 +13,7 @@ export TBDISPLAY_LOG_DIR="$LOG/logs"      # the apps write their log files here,
 export TBDISPLAY_LAYOUT_FILE="$LOG/layout.json"
 SERVER_KEY="$LOG/server/pairing-key"
 CLIENT_KEY="$LOG/client/pairing-key"
+client_key() { ls "$LOG"/client/keys/* 2>/dev/null | head -1; }      # pairing stores the key under the MacBook's name
 fails=0
 # Throwaway preferences, with the first-run checklist already dismissed, so these checks never touch your real settings
 PREFS_SUITE="tbdisplay.test.$$"
@@ -57,20 +58,20 @@ wait_text tbdisplay-server "Pair a new Mac" "[0-9]{3} [0-9]{3}" 15 && pass "the 
 imac=$(ax tbdisplay-client 'get value of every static text of window "TBDisplay"' | grep -oE "[0-9]{3} [0-9]{3}" | head -1)
 mac=$(ax tbdisplay-server 'get value of every static text of window "Pair a new Mac"' | grep -oE "[0-9]{3} [0-9]{3}" | head -1)
 [ -n "$imac" ] && [ "$imac" = "$mac" ] && pass "both screens show the same code ($imac)" || fail "the codes differ (iMac '$imac', MacBook '$mac')"
-[ ! -f "$CLIENT_KEY" ] && pass "no key reaches the iMac before the person confirms" || fail "the key arrived before confirmation"
+[ -z "$(client_key)" ] && pass "no key reaches the iMac before the person confirms" || fail "the key arrived before confirmation"
 
 # The person confirms on the MacBook: the iMac must still wait for its own person
 ax tbdisplay-server 'click button "Yes, it matches" of window "Pair a new Mac"' >/dev/null
 wait_text tbdisplay-server "Pair a new Mac" "Paired" 10 && pass "the MacBook panel says it is paired" || fail "the MacBook never said paired"
 sleep 1
-[ ! -f "$CLIENT_KEY" ] && pass "the iMac stores nothing until its own person confirms" || fail "the iMac stored the key before its person said yes"
+[ -z "$(client_key)" ] && pass "the iMac stores nothing until its own person confirms" || fail "the iMac stored the key before its person said yes"
 texts=$(ax tbdisplay-client 'get value of every static text of window "TBDisplay"')
 echo "$texts" | grep -q "same code as on your MacBook" && pass "the iMac asks whether the codes match" || fail "the iMac did not ask (got: ${texts:0:100})"
 # ... and now the iMac person confirms
 ax tbdisplay-client 'click button "Yes, it matches" of window "TBDisplay"' >/dev/null
 wait_text tbdisplay-client "TBDisplay" "Paired" 10 && pass "the iMac window says it is paired" || fail "the iMac never said paired"
-cmp -s "$SERVER_KEY" "$CLIENT_KEY" && pass "the iMac holds exactly the MacBook's key" || fail "the keys differ or the iMac has none"
-[ "$(stat -f %Lp "$CLIENT_KEY" 2>/dev/null)" = "600" ] && pass "the stored key is owner-only" || fail "the stored key is not private"
+cmp -s "$SERVER_KEY" "$(client_key)" && pass "the iMac holds exactly the MacBook's key" || fail "the keys differ or the iMac has none"
+[ "$(stat -f %Lp "$(client_key)" 2>/dev/null)" = "600" ] && pass "the stored key is owner-only" || fail "the stored key is not private"
 
 pkill -TERM -f "$C"; pkill -INT -f "$S"; sleep 4
 pgrep -f "tbdisplay-(server|client)" >/dev/null && fail "processes left running" || pass "no processes left running"

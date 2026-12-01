@@ -14,11 +14,16 @@ enum MacBookProbe {
         let lock = NSLock()
         private var _endpoint: NWEndpoint?
         private var _interface: NWInterface?
+        private var _name: String?
         private var _seen = Set<String>()
         private var _ready = false
         private var _failure: NWError?
         private var _notice: String?
-        func choose(_ endpoint: NWEndpoint, _ interface: NWInterface) { lock.lock(); if _endpoint == nil { _endpoint = endpoint; _interface = interface }; lock.unlock() }
+        /// The first Mac found is kept, unless a later one is the Mac the person chose.
+        func choose(_ endpoint: NWEndpoint, _ interface: NWInterface, name: String?, wanted: Bool) {
+            lock.lock(); if _endpoint == nil || wanted { _endpoint = endpoint; _interface = interface; _name = name }; lock.unlock()
+        }
+        var name: String? { lock.lock(); defer { lock.unlock() }; return _name }
         func see(_ names: [String]) { lock.lock(); _seen.formUnion(names); lock.unlock() }
         func markReady() { lock.lock(); _ready = true; lock.unlock() }
         func fail(_ error: NWError) { lock.lock(); _failure = error; lock.unlock() }
@@ -44,9 +49,10 @@ enum MacBookProbe {
     static func run(policy: InterfacePolicy) -> (findings: [Finding], outcome: ProbeOutcome?) {
         var mode = ConnectionMode.thunderbolt
         if case .mode(let chosen) = policy { mode = chosen }
-        guard let key = PairingKey.load() else {
+        guard let key = PairingKey.load(forMac: nil) else {
             return ([Finding(level: .problem, title: "This iMac has no pairing key", detail: "Choose Pair with MacBook... to get one.")], nil)
         }
+        let preferred = Prefs.defaults.string(forKey: Prefs.selectedMac)
         let queue = DispatchQueue(label: "tbdisplay.probe")
         let box = Box()
 
@@ -58,8 +64,12 @@ enum MacBookProbe {
                 let interfaces = result.interfaces.map { (name: $0.name, kind: interfaceKind($0.type)) }
                 box.see(interfaces.map { label($0.name, $0.kind) })
                 if let index = InterfaceChoice.pick(interfaces, policy: policy) {
-                    box.choose(result.endpoint, result.interfaces[index])
-                    found.signal()
+                    // With two Macs in reach, check the one the client would show: the Mac chosen, else the first found.
+                    var name: String?
+                    if case .service(let service, _, _, _) = result.endpoint { name = service }
+                    let wanted = preferred == nil || name == preferred
+                    box.choose(result.endpoint, result.interfaces[index], name: name, wanted: wanted)
+                    if wanted { found.signal() }
                 }
             }
         }
@@ -72,7 +82,7 @@ enum MacBookProbe {
         }
 
         // 2. Connect, and see whether the MacBook says anything
-        let params = makeTCPParameters(key: key)
+        let params = makeTCPParameters(key: PairingKey.load(forMac: box.name) ?? key)
         params.requiredInterface = interface
         let connection = NWConnection(to: endpoint, using: params)
         let finished = DispatchSemaphore(value: 0)

@@ -469,6 +469,7 @@ enum Prefs {
     static let updateCheckDisabled = "tbdisplay.updateCheckDisabled"   // the person turned automatic update checks off
     static let lastUpdateCheck = "tbdisplay.lastUpdateCheck"           // when the last successful check finished
     static let connectionMode = "tbdisplay.connectionMode"             // Thunderbolt, Wi-Fi or Ethernet
+    static let sendInput = "tbdisplay.sendInput"                       // the iMac sends its keyboard and mouse to the MacBook
     static let selectedMac = "tbdisplay.selectedMac"                   // the Mac the iMac shows when more than one is in reach
     static let wakeMAC = "tbdisplay.wakeMAC"                           // the iMac's Mac address, learned when it connects
     static let wakeInterface = "tbdisplay.wakeInterface"               // the interface it connected over (for example en5)

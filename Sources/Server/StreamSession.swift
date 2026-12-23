@@ -39,6 +39,7 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     // Pipeline state, only touched on `queue`
     private var started = false
     private var closed = false
+    private var ending = false      // the person chose Disconnect, so the display goes at once
     private var encoder: HEVCEncoder?
     private var stream: SCStream?
     private var inFlight = 0
@@ -74,6 +75,10 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     // Main-thread state
     private var display: VirtualDisplay?
     private var mainClosed = false     // set once the session is closed, so a retry loop stops
+    private var displaySpec: DisplayHold<VirtualDisplay>.Spec?
+
+    /// The display of a session that lost its connection, waiting for the iMac to come back. Main thread only.
+    static let displayHold = DisplayHold<VirtualDisplay>(remove: { $0.remove() })
 
     init(connection: NWConnection, options: ServerOptions, state: ServerState) {
         self.connection = connection
@@ -128,7 +133,7 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                                 onMessage: { [weak self] type, payload in self?.handle(type, payload) },
                                 onClose: { [weak self] error in
                                     if let error { log("Connection closed: \(error)") } else { log("Client disconnected") }
-                                    self?.close()
+                                    self?.close(keepDisplay: true)
                                 })
             case .failed(let error):
                 if self.handshakeDone {
@@ -137,7 +142,7 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                     log("Handshake failed from \(self.connection.endpoint): \(error). Wrong pairing key, or not a TBDisplay client.")
                     DispatchQueue.main.async { self.onHandshakeFailed?() }
                 }
-                self.close()
+                self.close(keepDisplay: self.handshakeDone)
             case .cancelled:
                 self.close()
             default:
@@ -303,6 +308,15 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // make another with the same identity. Retry for up to 20 seconds before giving up.
         func createDisplay(_ left: Int) {
             guard !mainClosed else { return }
+            let spec = DisplayHold<VirtualDisplay>.Spec(width: width, height: height, fps: fps, scale: scale, hiDPI: options.hiDPI)
+            self.displaySpec = spec
+            // Asked on every try: the old session may hand its display over a moment after this one starts.
+            if let display = Self.displayHold.take(spec) {
+                log("Reusing the display from the last connection, so the windows on it stay put.")
+                self.display = display
+                continuePipeline(display: display, width: width, height: height, fps: fps, scale: scale)
+                return
+            }
             if let display = VirtualDisplay(name: "iMac via Thunderbolt", pixelWidth: width, pixelHeight: height,
                                             refreshRate: Double(fps), hiDPI: options.hiDPI, scale: scale, quiet: left > 0) {
                 self.display = display
@@ -572,17 +586,24 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         queue.async { self.close() }
     }
 
+    /// A newer connection takes over: the display is left for it.
+    func replace() {
+        queue.async { self.close(keepDisplay: true) }
+    }
+
     /// The person chose Disconnect. The client is told so it stops retrying, then the session closes.
     func end() {
         queue.async {
             guard !self.closed else { return }
+            self.ending = true
             self.connection.send(content: frameMessage(.ended, Data()), completion: .contentProcessed { [weak self] _ in
                 self?.queue.async { self?.close() }
             })
         }
     }
 
-    private func close() {
+    /// `keepDisplay` holds the virtual display for a few seconds, for a connection that dropped or was replaced.
+    private func close(keepDisplay: Bool = false) {
         guard !closed else { return }
         closed = true
         DispatchQueue.main.async { self.mainClosed = true }
@@ -607,12 +628,16 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         encoder = nil
         connection.cancel()
 
-        let finish = { [weak self] in
-            DispatchQueue.main.async {
-                self?.display?.saveArrangement()
-                self?.display?.remove()
-                self?.display = nil
-                self?.onClose?()
+        let keep = keepDisplay && !ending
+        // Held strongly: a replaced session has no other owner, and its display must still be handed over.
+        let finish = { [self] in
+            DispatchQueue.main.async { [self] in
+                if let display {
+                    display.saveArrangement()
+                    if keep, let spec = displaySpec { Self.displayHold.put(display, spec) } else { display.remove() }
+                }
+                display = nil
+                onClose?()
             }
         }
         if let stream {

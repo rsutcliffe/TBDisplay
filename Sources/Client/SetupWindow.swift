@@ -17,6 +17,8 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     private let macPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private var macRow = NSStackView()
     let loginBox = NSButton(checkboxWithTitle: "Open at login", target: nil, action: nil)
+    let inputBox = NSButton(checkboxWithTitle: "Control the MacBook with this keyboard and mouse", target: nil, action: nil)
+    var onInputChange: ((Bool) -> Void)?
     var onQuit: (() -> Void)?
     var onCheck: (() -> Void)?
     var onReconnect: (() -> Void)?
@@ -56,6 +58,9 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         refreshUpdateRow()
         logButton.target = self; logButton.action = #selector(showLog)
         loginBox.target = self; loginBox.action = #selector(toggleLogin)
+        inputBox.target = self; inputBox.action = #selector(toggleInput)
+        let inputHint = NSTextField(labelWithString: "Also allow it in the MacBook's menu. Control-Option-Command-Q quits.")
+        inputHint.textColor = .secondaryLabelColor
         yesButton.target = self; yesButton.action = #selector(answerYes)
         noButton.target = self; noButton.action = #selector(answerNo)
         yesButton.isHidden = true; noButton.isHidden = true
@@ -84,7 +89,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         macRow.orientation = .horizontal
         macRow.spacing = 8
         macRow.isHidden = true
-        let stack = NSStackView(views: [title, status, codeLabel, answers, keyLine, version, updateLink, modeRow, macRow, loginBox, autoUpdateBox, buttons])
+        let stack = NSStackView(views: [title, status, codeLabel, answers, keyLine, version, updateLink, modeRow, macRow, inputBox, inputHint, loginBox, autoUpdateBox, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
@@ -167,6 +172,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     }
     @objc private func macChosen() { if let name = macPopUp.titleOfSelectedItem { onMacChange?(name) } }
     @objc private func toggleAutomaticUpdates() { UpdateController.shared.automaticChecks = (autoUpdateBox.state == .on) }
+    @objc private func toggleInput() { onInputChange?(inputBox.state == .on) }
     @objc private func toggleLogin() { LoginItemControl.click(); refreshLoginBox() }
     @objc private func showLog() { LoginItemControl.revealLog(name: "client") }
     @objc private func answerYes() { onPairingAnswer?(true) }

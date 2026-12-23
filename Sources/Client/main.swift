@@ -48,7 +48,7 @@ if let name = args.string("interface") { options.policy = .named(name) }
 if args.flag("any-interface") { options.policy = .any }
 options.windowed = args.flag("windowed")
 if let screen = args.int("screen") { options.screenIndex = screen }
-options.input = args.flag("input")
+options.input = args.flag("input") || Prefs.defaults.bool(forKey: Prefs.sendInput)
 
 // --check: the same check as the Check connection button, printed here, for support and for the tests
 if args.flag("check") {
@@ -69,7 +69,7 @@ final class VideoView: NSView {
     private var cursorPosition: CursorPosition?
     private let statusLabel = NSTextField(labelWithString: "")
     var onQuit: (() -> Void)?
-    var onInput: ((InputEvent) -> Void)?   // set only when --input is on
+    var onInput: ((InputEvent) -> Void)? { didSet { updateTrackingAreas() } }   // set only while input is sent
     var onSwitchMac: (() -> Void)?         // Control-Option-Command-M: show the other Mac
 
     override init(frame: NSRect) {
@@ -107,6 +107,11 @@ final class VideoView: NSView {
         CATransaction.commit()
         placeCursor()
     }
+
+    /// The iMac's own pointer is invisible over the picture; the MacBook's is drawn there instead. macOS applies
+    /// this again whenever the pointer comes over the view, which the one-off hide in `present` does not.
+    private static let noCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1)), hotSpot: .zero)
+    override func resetCursorRects() { addCursorRect(bounds, cursor: Self.noCursor) }
 
     // MARK: Pointer from the MacBook (main thread)
 
@@ -344,10 +349,19 @@ final class Client {
         queue.async { self.publishMacs(); self.connect() }
     }
 
+    /// The checkbox in the setup window. It applies from the next picture, without a restart.
+    func setInput(_ on: Bool) {
+        queue.async { [weak self] in
+            self?.options.input = on
+            if !on { self?.captureMouse(false) }
+        }
+    }
+
     /// With --input the iMac pointer is detached from the screen while connected, so its movement
     /// goes to the MacBook and can run past the edge of this display. It is released when the link drops.
     private func captureMouse(_ on: Bool) {
-        guard options.input, on != mouseCaptured else { return }
+        let on = on && options.input
+        guard on != mouseCaptured else { return }
         mouseCaptured = on
         DispatchQueue.main.async { _ = CGAssociateMouseAndMouseCursorPosition(on ? 0 : 1) }
     }
@@ -772,7 +786,6 @@ window.isReleasedWhenClosed = false
 
 let videoView = VideoView(frame: window.contentLayoutRect)
 videoView.autoresizingMask = [.width, .height]
-window.acceptsMouseMovedEvents = options.input
 videoView.onQuit = {
     log("Quitting")
     _ = CGAssociateMouseAndMouseCursorPosition(1)   // give the iMac pointer back
@@ -811,6 +824,12 @@ func present(_ model: ClientModel) {
     }
     app.activate(ignoringOtherApps: true)
 }
+// macOS ignores a hide from an app that is not the active one, so it is repeated on becoming active.
+NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+    guard cursorHidden else { return }
+    _ = CGDisplayShowCursor(CGMainDisplayID())     // one hide is matched by one show
+    _ = CGDisplayHideCursor(CGMainDisplayID())
+}
 if options.windowed { window.makeKeyAndOrderFront(nil) }
 let reportWindow = ReportWindow()
 reportWindow.extra = { MacBookProbe.run(policy: options.policy) }
@@ -841,8 +860,6 @@ let appItem = NSMenuItem()
 mainMenu.addItem(appItem)
 let appMenu = NSMenu()
 let quitItem = NSMenuItem(title: "Quit tbdisplay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-// With --input, plain Command-Q belongs to the MacBook.
-if options.input { quitItem.keyEquivalentModifierMask = [.control, .option, .command] }
 appMenu.addItem(quitItem)
 final class MenuAction: NSObject {
     let run: () -> Void
@@ -864,7 +881,21 @@ setupWindow?.onModeChange = { client.setMode($0) }
 setupWindow?.onMacChange = { client.setMac($0) }
 client.onMacs = { setupWindow?.setMacs($0, selected: $1) }
 videoView.onSwitchMac = { client.switchToNextMac() }
-if options.input { videoView.onInput = { client.sendInput($0) } }
+/// Everything on the main thread that depends on whether this Mac's keyboard and mouse are sent.
+func applyInput(_ on: Bool) {
+    videoView.onInput = on ? { client.sendInput($0) } : nil
+    window.acceptsMouseMovedEvents = on
+    // While they are sent, plain Command-Q belongs to the MacBook.
+    quitItem.keyEquivalentModifierMask = on ? [.control, .option, .command] : [.command]
+}
+applyInput(options.input)
+setupWindow?.inputBox.state = options.input ? .on : .off
+setupWindow?.inputBox.isEnabled = !args.flag("input")     // --input forces it on
+setupWindow?.onInputChange = { on in
+    Prefs.defaults.set(on, forKey: Prefs.sendInput)
+    client.setInput(on)
+    applyInput(on)
+}
 client.start()
 
 app.run()

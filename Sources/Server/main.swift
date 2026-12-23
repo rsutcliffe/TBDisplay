@@ -119,7 +119,7 @@ final class Server {
                     if let old = self.session, old !== session {
                         log("New client replacing the existing session")
                         old.onClose = nil
-                        old.stop()
+                        old.replace()
                     }
                     self.session = session
                 }
@@ -159,6 +159,7 @@ final class Server {
         pending.forEach { $0.stop() }
         pending = []
         session?.end()
+        StreamSession.displayHold.drop()
         log("Disconnected from the menu. New connections are refused until you choose Allow connections.")
     }
 
@@ -175,6 +176,7 @@ final class Server {
         pending.forEach { $0.stop() }
         pending = []
         session?.end()
+        StreamSession.displayHold.drop()
     }
 
     /// Stops everything. `then` runs once the virtual display has really been removed (or after 4 seconds),
@@ -184,6 +186,7 @@ final class Server {
         pending = []
         listener?.cancel()
         listener = nil
+        StreamSession.displayHold.drop()
         guard let active = session else { then(); return }
         session = nil
         var finished = false

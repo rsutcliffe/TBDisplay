@@ -38,11 +38,12 @@ final class WakeSender {
     }
 
     /// Called when an iMac has proved it holds the key: remember its Mac address. Reading the table runs two short
-    /// system tools, so it is done off the main thread.
+    /// system tools with a strict timeout, off the main thread.
     func learn(address: String, interface: String?) {
         DispatchQueue.global().async {
             let found = ["/usr/sbin/ndp", "/usr/sbin/arp"].lazy.compactMap { tool -> (mac: String, interface: String?)? in
-                guard let output = WakeSender.run(tool, ["-an"]), let mac = WakeOnLan.macInNeighbourTable(output, address: address) else { return nil }
+                let output = DiagnosticsRunner.output(of: tool, ["-an"], timeout: 5)
+                guard !output.isEmpty, let mac = WakeOnLan.macInNeighbourTable(output, address: address) else { return nil }
                 return (mac, WakeOnLan.interfaceInNeighbourTable(output, address: address))
             }.first
             DispatchQueue.main.async {
@@ -57,21 +58,28 @@ final class WakeSender {
         }
     }
 
-    /// Sends the magic packet, then watches for the iMac connecting so the log says whether the wake worked.
+    /// Sends the magic packet off the main thread, then watches for the iMac connecting so the log says whether it worked.
     func wake(reason: String) {
         guard let text = savedMAC, let mac = WakeOnLan.parseMAC(text), let packet = WakeOnLan.magicPacket(mac: mac) else {
             lastResult = "No iMac has connected yet, so there is nothing to wake."
             return
         }
         let interface = Prefs.defaults.string(forKey: Prefs.wakeInterface)
-        guard WakeSender.broadcast(packet, interface: interface) else {
-            lastResult = "Could not send the wake packet."
-            log("Could not send the wake packet to \(text) on \(interface ?? "any interface").")
-            return
+        lastResult = "Sending wake packet…"
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let ok = WakeSender.broadcast(packet, interface: interface)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard ok else {
+                    self.lastResult = "Could not send the wake packet."
+                    log("Could not send the wake packet to \(text) on \(interface ?? "any interface").")
+                    return
+                }
+                log("Sent a wake packet to \(text) on \(interface ?? "any interface") (\(reason)).")
+                self.lastResult = "Wake sent. Waiting for the iMac…"
+                self.watchForIMac(since: Date())
+            }
         }
-        log("Sent a wake packet to \(text) on \(interface ?? "any interface") (\(reason)).")
-        lastResult = "Wake sent. Waiting for the iMac…"
-        watchForIMac(since: Date())
     }
 
     private func watchForIMac(since start: Date) {
@@ -95,19 +103,6 @@ final class WakeSender {
     }
 
     // MARK: - Plumbing
-
-    private static func run(_ tool: String, _ arguments: [String]) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tool)
-        process.arguments = arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return String(data: data, encoding: .utf8)
-    }
 
     /// UDP broadcast to port 9, three times, out of one interface when it is named.
     private static func broadcast(_ packet: Data, interface: String?) -> Bool {

@@ -69,10 +69,15 @@ final class StreamRecorder {
         var chunk = Data()
         if isKeyframe, let config { chunk.append(AnnexB.parameterSets(config.parameterSets)) }
         chunk.append(body)
-        stream?.write(chunk)
-        let seconds = started.map { now().timeIntervalSince($0) } ?? 0
-        list?.write(Data("\(index),\(ptsMicros),\(body.count),\(isKeyframe ? 1 : 0),\(String(format: "%.3f", seconds))\n".utf8))
-        index += 1
+        do {
+            try stream?.write(contentsOf: chunk)
+            let seconds = started.map { now().timeIntervalSince($0) } ?? 0
+            try list?.write(contentsOf: Data("\(index),\(ptsMicros),\(body.count),\(isKeyframe ? 1 : 0),\(String(format: "%.3f", seconds))\n".utf8))
+            index += 1
+        } catch {
+            // Stop recording cleanly (for example if the disk fills up) instead of crashing the stream.
+            finish()
+        }
     }
 
     /// The folder and both files are owner-only, because the recording shows the screen.

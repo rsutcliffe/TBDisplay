@@ -97,12 +97,16 @@ enum MacBookProbe {
         _ = finished.wait(timeout: .now() + connectSeconds)
         var outcome: ProbeOutcome
         if box.ready {
+            let noticeDone = DispatchSemaphore(value: 0)
             receiveMessages(on: connection,
                             onMessage: { type, payload in
-                                if MessageType(rawValue: type) == .notice { box.setNotice(String(decoding: payload.prefix(300), as: UTF8.self)) }
+                                if MessageType(rawValue: type) == .notice {
+                                    box.setNotice(String(decoding: payload.prefix(300), as: UTF8.self))
+                                    noticeDone.signal()
+                                }
                             },
-                            onClose: { _ in })
-            Thread.sleep(forTimeInterval: listenSeconds)
+                            onClose: { _ in noticeDone.signal() })
+            _ = noticeDone.wait(timeout: .now() + listenSeconds)
             outcome = box.notice.map { .notice($0) } ?? .reachable
         } else if case .tls? = box.failure {
             outcome = .handshakeRefused

@@ -22,7 +22,12 @@ final class PairingGuestController: NSObject {
 
     func start() {
         flow = PairingFlowModel(role: .guest)
-        let generation: Int = queue.sync { found = false; latest = []; return gate.advance() }
+        let generation: Int = queue.sync {
+            browser?.cancel(); browser = nil
+            guest?.cancel(); guest = nil
+            found = false; latest = []
+            return gate.advance()
+        }
         onChange?(flow)
         let browser = NWBrowser(for: .bonjour(type: pairServiceType, domain: nil), using: .tcp)
         browser.browseResultsChangedHandler = { [weak self] results, _ in

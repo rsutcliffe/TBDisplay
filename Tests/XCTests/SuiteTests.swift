@@ -36,4 +36,5 @@ final class SuiteTests: XCTestCase {
     func testWakeOnLan() { run("WakeOnLan", runWakeOnLanTests) }
     func testMacChoice() { run("MacChoice", runMacChoiceTests) }
     func testDisplayHold() { run("DisplayHold", runDisplayHoldTests) }
+    func testReliability() { run("Reliability", runReliabilityTests) }
 }

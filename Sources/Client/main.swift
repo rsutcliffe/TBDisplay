@@ -231,6 +231,7 @@ final class Client {
     private var options: ClientOptions
     private let hello: Hello
     private let view: VideoView
+    private let renderer: AVSampleBufferVideoRenderer
     private let queue = DispatchQueue(label: "tbdisplay.client", qos: .userInteractive)
     var onModel: ((ClientModel) -> Void)?      // called on the main thread whenever the model changes
     var onMacs: (([String], String?) -> Void)? // main thread: the Macs known by name, and the one shown or chosen
@@ -245,7 +246,13 @@ final class Client {
     private var endedPolling = false
     private var browseStartedAt = Date()     // when the current search for the MacBook began
     private var ended = false              // the MacBook said Disconnect: no retrying until the person presses Reconnect
+    private var stopped = false
     private var connection: NWConnection?
+    private var reconnectWork: DispatchWorkItem?
+    private var reconnectBackoff = BackoffSchedule.clientAfterRefusal
+    private var rendererHealth = RendererHealth()
+    private var decodeFailureObserver: NSObjectProtocol?
+    private var clientHeartbeatTimer: DispatchSourceTimer?
     private var key = Data()
     private var browser: NWBrowser?
     private var found: [String: (result: NWBrowser.Result, interface: NWInterface?)] = [:]   // Macs the current search has found, by name
@@ -272,6 +279,7 @@ final class Client {
     init(options: ClientOptions, screen: NSScreen, view: VideoView) {
         self.options = options
         self.view = view
+        self.renderer = view.displayLayer.sampleBufferRenderer
         let scale = screen.backingScaleFactor
         // Report the panel's native pixels, not the current scaled mode, so the stream stays sharp.
         var pixelW = Int(screen.frame.width * scale), pixelH = Int(screen.frame.height * scale)
@@ -289,9 +297,28 @@ final class Client {
                            appVersion: appVersion)
     }
 
-    private var renderer: AVSampleBufferVideoRenderer { view.displayLayer.sampleBufferRenderer }
-
     func start() {
+        decodeFailureObserver = NotificationCenter.default.addObserver(
+            forName: .AVSampleBufferDisplayLayerFailedToDecode, object: view.displayLayer, queue: nil
+        ) { [weak self] _ in
+            self?.queue.async {
+                guard let self, !self.stopped, self.connection != nil else { return }
+                log("Decoder reported a frame decode failure. Flushing and requesting a fresh keyframe.")
+                self.renderer.flush()
+                self.rendererHealth.reset()
+                self.awaitingKeyframe = true
+                self.requestKeyframe(force: true)
+            }
+        }
+
+        let heartbeat = DispatchSource.makeTimerSource(queue: queue)
+        heartbeat.schedule(deadline: .now() + 2, repeating: 2)
+        heartbeat.setEventHandler { [weak self] in
+            guard let self, !self.stopped, self.gotServerData, let conn = self.connection else { return }
+            conn.send(content: frameMessage(.heartbeat, Data()), completion: .idempotent)
+        }
+        heartbeat.resume()
+        clientHeartbeatTimer = heartbeat
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 5, repeating: 5)
         timer.setEventHandler { [weak self] in
@@ -338,10 +365,10 @@ final class Client {
                BrowseRefresh.due(startedAt: self.browseStartedAt, now: Date()) {
                 self.browse()
             }
-            guard self.connection != nil,
+            guard let active = self.connection,
                   Watchdog.shouldDrop(armed: self.gotServerData, lastMessage: self.lastMessage, now: Date(), limit: 4) else { return }
             log("No data from the MacBook for 4 seconds")
-            self.disconnected(nil, lost: true)
+            self.disconnected(nil, from: active, lost: true)
         }
         dog.resume()
         watchdog = dog
@@ -381,13 +408,27 @@ final class Client {
 
     // MARK: Connecting (on queue)
 
+    private func scheduleReconnect(after delay: TimeInterval) {
+        reconnectWork?.cancel()
+        guard !stopped, !ended else { reconnectWork = nil; return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped, !self.ended, self.connection == nil else { return }
+            self.reconnectWork = nil
+            self.connect()
+        }
+        reconnectWork = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func connect() {
-        guard !ended else { return }
+        guard !stopped, !ended, connection == nil else { return }
+        reconnectWork?.cancel()
+        reconnectWork = nil
         // The pairing key is read each time, so copying it in while the client waits is enough.
         guard let loaded = PairingKey.load(forMac: nil) else {
             log("No pairing key in \(PairingKey.defaultURL.deletingLastPathComponent().path). Press Pair with MacBook... to pair.")
             event(.keyMissing)
-            queue.asyncAfter(deadline: .now() + 2) { [weak self] in if self?.connection == nil { self?.connect() } }
+            scheduleReconnect(after: 2)
             return
         }
         key = loaded
@@ -499,7 +540,10 @@ final class Client {
             self.ended = false
             self.lastProgress = Date()
             self.stallReported = false
-            if self.connection != nil { self.disconnected(nil) } else { self.connect() }
+            self.reconnectBackoff = BackoffSchedule.clientAfterRefusal
+            self.reconnectWork?.cancel()
+            self.reconnectWork = nil
+            if let active = self.connection { self.disconnected(nil, from: active) } else { self.connect() }
             self.avoidMac = nil
             self.publishMacs()
         }
@@ -519,6 +563,9 @@ final class Client {
     }
 
     private func open(_ endpoint: NWEndpoint, params: NWParameters) {
+        guard !stopped else { return }
+        reconnectWork?.cancel()
+        reconnectWork = nil
         let conn = NWConnection(to: endpoint, using: params)
         connection = conn
         event(.connecting)
@@ -528,27 +575,34 @@ final class Client {
             case .ready:
                 guard negotiatedAsExpected(conn) else {
                     log("Refusing the connection: it did not negotiate the expected encryption (\(encryptionSummary(of: conn))).")
-                    self.disconnected(nil)
+                    self.disconnected(nil, from: conn)
                     return
                 }
                 log("Connected to \(endpoint) via \(interfaceName(of: conn) ?? "unknown interface"), \(encryptionSummary(of: conn))")
                 self.lastMessage = Date()
                 self.gotServerData = false
                 self.shownPicture = false
+                self.rendererHealth.reset()
                 self.sendHello()
                 self.requestKeyframe(force: true)
                 receiveMessages(on: conn,
-                                onMessage: { [weak self] type, payload in self?.handle(type, payload) },
-                                onClose: { [weak self] error in self?.disconnected(error) })
+                                onMessage: { [weak self] type, payload in
+                                    guard let self, self.connection === conn else { return }
+                                    self.handle(type, payload)
+                                },
+                                onClose: { [weak self] error in
+                                    guard let self, self.connection === conn else { return }
+                                    self.disconnected(error, from: conn)
+                                })
             case .failed(let error):
-                self.disconnected(error)
+                self.disconnected(error, from: conn)
             case .waiting(let error):
                 log("Waiting to connect: \(error)")
                 // macOS leaves a refused connection waiting and may never retry, so retry ourselves.
                 self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in
                     guard let self, self.connection === conn else { return }
                     if case .ready = conn.state { return }
-                    self.disconnected(error)
+                    self.disconnected(error, from: conn)
                 }
             default:
                 break
@@ -561,26 +615,34 @@ final class Client {
             guard let self, self.connection === conn else { return }
             if case .ready = conn.state { return }
             log("No answer from the MacBook after \(Int(Client.connectTimeout)) seconds. Trying again.")
-            self.disconnected(nil)
+            self.disconnected(nil, from: conn)
         }
     }
 
-    private func disconnected(_ error: Error?, lost: Bool = false) {
-        guard let conn = connection else { return }
+    private func disconnected(_ error: Error?, from expected: NWConnection? = nil, lost: Bool = false) {
+        guard let conn = connection, expected == nil || expected === conn else { return }
         log("Disconnected\(error.map { ": \($0)" } ?? "")")
         conn.cancel()
         connection = nil
         format = nil
         awaitingKeyframe = true
+        rendererHealth.reset()
         renderer.flush(removingDisplayedImage: true) { }
         DispatchQueue.main.async { self.view.setCursorPosition(nil) }
         cursorLogged = false
-        event(lost ? .lost : .closed(hadData: gotServerData))
+        let hadData = gotServerData
+        event(lost ? .lost : .closed(hadData: hadData))
         captureMouse(false)
-        if !gotServerData { avoidMac = currentMac }     // refused: the other Mac, if there is one, gets the next attempt
-        if gotServerData { lastProgress = Date(); stallReported = false }      // a link that was working starts a fresh wait
+        if !hadData { avoidMac = currentMac }     // refused: the other Mac, if there is one, gets the next attempt
+        if hadData {
+            lastProgress = Date()
+            stallReported = false
+            reconnectBackoff = BackoffSchedule.clientAfterData
+        }
         gotServerData = false   // so the watchdog leaves the next attempt alone until it has data
-        queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.connect() }
+        guard !stopped, !ended else { return }
+        let delay = reconnectBackoff.nextDelay()
+        scheduleReconnect(after: delay)
     }
 
     /// The person chose a different way to connect. It is saved, and the search starts again that way.
@@ -590,8 +652,11 @@ final class Client {
             guard let self else { return }
             self.options.policy = .mode(mode)
             self.ended = false
+            self.reconnectBackoff = BackoffSchedule.clientAfterRefusal
+            self.reconnectWork?.cancel()
+            self.reconnectWork = nil
             log("Connect over: \(mode.title).")
-            if self.connection != nil { self.disconnected(nil) } else { self.connect() }
+            if let active = self.connection { self.disconnected(nil, from: active) } else { self.connect() }
         }
     }
 
@@ -602,7 +667,45 @@ final class Client {
             self.ended = false
             self.lastProgress = Date()
             self.stallReported = false
+            self.reconnectBackoff = BackoffSchedule.clientAfterRefusal
+            self.reconnectWork?.cancel()
+            self.reconnectWork = nil
             self.connect()
+        }
+    }
+
+    /// Called when macOS wakes or the Thunderbolt Bridge returns, so recovery happens right away instead of waiting out timers.
+    func recoverNow(reason: String) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.connection == nil else { return }
+            log("Refreshing connection after \(reason).")
+            if self.ended {
+                self.endedPollStartedAt = .distantPast
+                return
+            }
+            self.reconnectBackoff.reset()
+            self.reconnectWork?.cancel()
+            self.reconnectWork = nil
+            self.connect()
+        }
+    }
+
+    /// Cleanly tears down sockets and timers before exiting so the MacBook sees a clean close right away.
+    func stop() {
+        queue.sync {
+            guard !stopped else { return }
+            stopped = true
+            reconnectWork?.cancel(); reconnectWork = nil
+            clientHeartbeatTimer?.cancel(); clientHeartbeatTimer = nil
+            watchdog?.cancel(); watchdog = nil
+            statsTimer?.cancel(); statsTimer = nil
+            browser?.cancel(); browser = nil
+            connection?.cancel(); connection = nil
+            captureMouse(false)
+        }
+        if let observer = decodeFailureObserver {
+            NotificationCenter.default.removeObserver(observer)
+            decodeFailureObserver = nil
         }
     }
 
@@ -688,11 +791,23 @@ final class Client {
         guard payload.count > VideoFrameHeader.size else { return }
         let isKeyframe = payload[payload.startIndex] & 1 == 1
         let frameData = payload.dropFirst(VideoFrameHeader.size)
+        guard !frameData.isEmpty else { return }
 
-        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+        switch rendererHealth.check(isReadyForMoreMediaData: renderer.isReadyForMoreMediaData,
+                                    statusFailed: renderer.status == .failed,
+                                    requiresFlush: renderer.requiresFlushToResumeDecoding) {
+        case .flushAndRequestKeyframe:
             log("Decoder reset\(renderer.error.map { ": \($0.localizedDescription)" } ?? "")")
             renderer.flush()
             awaitingKeyframe = true
+            if !isKeyframe {
+                requestKeyframe(force: true)
+                return
+            }
+        case .dropAndWait:
+            return
+        case .enqueue:
+            break
         }
         if awaitingKeyframe && !isKeyframe {
             requestKeyframe()
@@ -712,7 +827,8 @@ final class Client {
                 dataLength: length, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == kCMBlockBufferNoErr,
               let block else { return }
         let copyStatus = frameData.withUnsafeBytes { raw -> OSStatus in
-            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: length)
+            guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+            return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block, offsetIntoDestination: 0, dataLength: length)
         }
         guard copyStatus == kCMBlockBufferNoErr else { return }
 
@@ -754,6 +870,7 @@ final class Client {
         }
         lastProgress = Date()
         stallReported = false
+        reconnectBackoff = BackoffSchedule.clientAfterRefusal
         captureMouse(true)
         event(.dataReceived)
     }
@@ -786,14 +903,6 @@ window.isReleasedWhenClosed = false
 
 let videoView = VideoView(frame: window.contentLayoutRect)
 videoView.autoresizingMask = [.width, .height]
-videoView.onQuit = {
-    log("Quitting")
-    _ = CGAssociateMouseAndMouseCursorPosition(1)   // give the iMac pointer back
-    NSApp.terminate(nil)
-}
-NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
-    _ = CGAssociateMouseAndMouseCursorPosition(1)
-}
 window.contentView = videoView
 window.makeFirstResponder(videoView)
 
@@ -801,7 +910,6 @@ window.makeFirstResponder(videoView)
 // full-screen picture once it is. The model decides which.
 let setupWindow: SetupWindow? = options.windowed ? nil : SetupWindow()
 UpdateController.shared.checkAtLaunchIfDue()
-setupWindow?.onQuit = videoView.onQuit
 var cursorHidden = false
 let displayAwake = DisplayAwake()      // held only while a picture is streaming
 func present(_ model: ClientModel) {
@@ -875,6 +983,41 @@ appItem.submenu = appMenu
 app.mainMenu = mainMenu
 
 let client = Client(options: options, screen: screen, view: videoView)
+let cleanQuit = {
+    log("Quitting")
+    client.stop()
+    displayAwake.set(false)
+    if cursorHidden { cursorHidden = false; _ = CGDisplayShowCursor(CGMainDisplayID()) }
+    _ = CGAssociateMouseAndMouseCursorPosition(1)   // give the iMac pointer back
+    NSApp.terminate(nil)
+}
+videoView.onQuit = cleanQuit
+setupWindow?.onQuit = cleanQuit
+NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+    client.stop()
+    displayAwake.set(false)
+    _ = CGAssociateMouseAndMouseCursorPosition(1)
+}
+if !options.windowed {
+    NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in
+        let currentScreens = NSScreen.screens
+        guard !currentScreens.isEmpty else { return }
+        let active = currentScreens[min(max(options.screenIndex, 0), currentScreens.count - 1)]
+        window.setFrame(active.frame, display: true)
+    }
+}
+PowerLog.onDidWake = { client.recoverNow(reason: "wake") }
+PowerLog.onBridgeCameUp = { client.recoverNow(reason: "Thunderbolt Bridge came up") }
+
+var clientSignalSources: [DispatchSourceSignal] = []
+for sig in [SIGINT, SIGTERM, SIGHUP] {
+    signal(sig, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+    source.setEventHandler { cleanQuit() }
+    source.resume()
+    clientSignalSources.append(source)
+}
+
 client.onModel = present
 setupWindow?.onReconnect = { client.reconnect() }
 setupWindow?.onModeChange = { client.setMode($0) }

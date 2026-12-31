@@ -532,7 +532,7 @@ final class LogFile {
 
 func log(_ message: String) {
     let line = "[\(logFormatter.string(from: Date()))] \(message)\n"
-    FileHandle.standardError.write(Data(line.utf8))
+    try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
     LogFile.shared?.append(line)
 }
 

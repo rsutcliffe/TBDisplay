@@ -15,6 +15,20 @@ final class HEVCEncoder {
     private var session: VTCompressionSession?
     private let width: Int32
     private let height: Int32
+    private let statusLock = NSLock()
+    private var _lastErrorStatus: OSStatus = noErr
+
+    /// Most recent non-zero VideoToolbox error status (0 when healthy). Thread-safe.
+    var lastErrorStatus: OSStatus {
+        statusLock.lock(); defer { statusLock.unlock() }
+        return _lastErrorStatus
+    }
+
+    private func recordStatus(_ status: OSStatus) {
+        statusLock.lock()
+        _lastErrorStatus = status
+        statusLock.unlock()
+    }
 
     /// Set to true to make the next encoded frame a keyframe.
     /// Only touch this from the pipeline queue.
@@ -90,12 +104,21 @@ final class HEVCEncoder {
             duration: .invalid,
             frameProperties: properties,
             infoFlagsOut: nil
-        ) { status, _, sampleBuffer in
-            guard status == noErr, let sampleBuffer else { completion(nil); return }
+        ) { [weak self] status, _, sampleBuffer in
+            guard status == noErr, let sampleBuffer else {
+                if status != noErr {
+                    self?.recordStatus(status)
+                    log("Encode callback failed (\(status))")
+                }
+                completion(nil)
+                return
+            }
+            self?.recordStatus(noErr)
             completion(HEVCEncoder.extract(sampleBuffer))
         }
 
         if status != noErr {
+            recordStatus(status)
             log("Encode failed (\(status))")
             forceKeyframe = true
             completion(nil)
@@ -115,9 +138,11 @@ final class HEVCEncoder {
     private static func extract(_ sampleBuffer: CMSampleBuffer) -> EncodedFrame? {
         guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
         let length = CMBlockBufferGetDataLength(block)
+        guard length > 0 else { return nil }
         var data = Data(count: length)
         let copyStatus = data.withUnsafeMutableBytes { raw -> OSStatus in
-            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: raw.baseAddress!)
+            guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+            return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: base)
         }
         guard copyStatus == kCMBlockBufferNoErr else { return nil }
 

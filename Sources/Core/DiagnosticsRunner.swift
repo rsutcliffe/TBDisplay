@@ -1,6 +1,7 @@
 // Runs the macOS commands the connection check reads, safely: a command that is missing, fails, hangs or
 // never stops cannot freeze the window or flood memory.
 
+import Darwin
 import Foundation
 
 enum DiagnosticsRunner {
@@ -15,15 +16,19 @@ enum DiagnosticsRunner {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
+        let readHandle = pipe.fileHandleForReading
 
         let lock = NSLock()
         var data = Data()
         var capped = false
         let done = DispatchSemaphore(value: 0)
-        pipe.fileHandleForReading.readabilityHandler = { handle in
+        readHandle.readabilityHandler = { handle in
             let chunk = handle.availableData
             lock.lock(); defer { lock.unlock() }
-            if chunk.isEmpty { return }
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
             data.append(chunk.prefix(sizeLimit - data.count))
             if data.count >= sizeLimit, !capped {
                 capped = true
@@ -31,26 +36,63 @@ enum DiagnosticsRunner {
             }
         }
         process.terminationHandler = { _ in done.signal() }
-        do { try process.run() } catch { return "" }
+        do { try process.run() } catch {
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
+            try? pipe.fileHandleForWriting.close()
+            return ""
+        }
+        try? pipe.fileHandleForWriting.close()
 
-        if done.wait(timeout: .now() + timeout) == .timedOut {
-            if process.isRunning { process.terminate() }
-            pipe.fileHandleForReading.readabilityHandler = nil
+        let timedOut = done.wait(timeout: .now() + timeout) == .timedOut
+        if timedOut {
+            if process.isRunning {
+                process.terminate()
+                // Escalate to SIGKILL if a hung macOS tool (such as system_profiler on a wedged bus) ignores SIGTERM.
+                if done.wait(timeout: .now() + 0.15) == .timedOut, process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                    _ = done.wait(timeout: .now() + 0.15)
+                }
+            }
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
             lock.lock(); defer { lock.unlock() }
             return capped ? String(decoding: data, as: UTF8.self) : ""
         }
         Thread.sleep(forTimeInterval: 0.05)            // let the last chunk arrive
-        pipe.fileHandleForReading.readabilityHandler = nil
+        readHandle.readabilityHandler = nil
+        try? readHandle.close()
         lock.lock(); defer { lock.unlock() }
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// The whole check on this Mac: reads the three sources and builds the report.
+    /// The whole check on this Mac: reads the three sources in parallel and builds the report.
     /// `extra` is what the app learned by really trying to connect (or about itself): it goes first, so the top line is the real reason.
     static func run(appVersion: String, protocolVersion: UInt32, extra: (findings: [Finding], outcome: ProbeOutcome?) = ([], nil)) -> String {
-        let thunderbolt = output(of: "/usr/sbin/system_profiler", ["SPThunderboltDataType"], timeout: 20)
-        let usb = output(of: "/usr/sbin/system_profiler", ["SPUSBHostDataType"], timeout: 20)
-        let bridge = output(of: "/sbin/ifconfig", ["bridge0"], timeout: 5)
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var thunderbolt = "", usb = "", bridge = ""
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = output(of: "/usr/sbin/system_profiler", ["SPThunderboltDataType"], timeout: 20)
+            lock.lock(); thunderbolt = text; lock.unlock()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = output(of: "/usr/sbin/system_profiler", ["SPUSBHostDataType"], timeout: 20)
+            lock.lock(); usb = text; lock.unlock()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = output(of: "/sbin/ifconfig", ["bridge0"], timeout: 5)
+            lock.lock(); bridge = text; lock.unlock()
+            group.leave()
+        }
+        group.wait()
+
         var cable = Diagnostics.thunderbolt(thunderbolt) + Diagnostics.usb(usb) + Diagnostics.bridge(bridge)
         if let outcome = extra.outcome { cable = ConnectionProbe.reconcile(cable: cable, outcome: outcome) }
         let findings = extra.findings + cable + Diagnostics.advice(cable)

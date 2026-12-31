@@ -11,6 +11,7 @@ final class DisplayAwake {
     private var assertion: IOPMAssertionID = 0
     private var held = false
     private var timer: Timer?
+    private var launchObserver: NSObjectProtocol?
 
     func set(_ on: Bool) {
         guard on != held else { return }
@@ -22,11 +23,24 @@ final class DisplayAwake {
             IOPMAssertionDeclareUserActivity("tbdisplay picture started" as CFString, kIOPMUserActiveLocal, &activity)
             log("Holding this iMac awake while the picture is on.")
             closeScreenSaver()
-            timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.closeScreenSaver() }
+            // Close a screen saver immediately if macOS launches one, with a light fallback check.
+            launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                   app.bundleIdentifier == "com.apple.ScreenSaver.Engine" {
+                    self?.closeScreenSaver()
+                }
+            }
+            timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.closeScreenSaver() }
         } else {
             IOPMAssertionRelease(assertion)
             timer?.invalidate()
             timer = nil
+            if let observer = launchObserver {
+                NSWorkspace.shared.notificationCenter.removeObserver(observer)
+                launchObserver = nil
+            }
             log("No longer holding this iMac awake.")
         }
         held = on

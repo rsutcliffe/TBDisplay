@@ -56,6 +56,10 @@ final class Server {
     private(set) var gate = ConnectionGate()
     private var pending: [StreamSession] = []      // shaking hands, kept alive until they finish or fail
     private let queue = DispatchQueue(label: "tbdisplay.listener")
+    private var listenerBackoff = BackoffSchedule.serverListener
+    private var listenerRestartWork: DispatchWorkItem?
+    private var listenerReady = false
+    private var shuttingDown = false
 
     init(options: ServerOptions, key: Data, state: ServerState) {
         self.options = options
@@ -69,19 +73,33 @@ final class Server {
     }
 
     func start() throws {
+        listenerRestartWork?.cancel()
+        listenerRestartWork = nil
         guard let port = NWEndpoint.Port(rawValue: options.port) else { throw ProtocolError.badVersion }
         let listener = try NWListener(using: makeTCPParameters(key: key), on: port)
         listener.service = NWListener.Service(name: Host.current().localizedName ?? "MacBook", type: serviceType)
-        listener.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
-            switch state {
-            case .ready:
-                log("Listening on port \(self.options.port), accepting connections \(self.options.policy.summary). Start tbdisplay-client on the iMac.")
-            case .failed(let error):
-                log("Listener failed: \(error)")
-                exit(1)
-            default:
-                break
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard let self, let listener else { return }
+            DispatchQueue.main.async {
+                guard self.listener === listener, !self.shuttingDown else { return }
+                switch state {
+                case .ready:
+                    self.listenerReady = true
+                    self.listenerBackoff.reset()
+                    log("Listening on port \(self.options.port), accepting connections \(self.options.policy.summary). Start tbdisplay-client on the iMac.")
+                case .waiting(let error):
+                    self.listenerReady = false
+                    log("Listener waiting: \(error). Will recover automatically if it stays waiting.")
+                    self.scheduleListenerRestart(ifStillWaiting: listener, after: 5)
+                case .failed(let error):
+                    self.listenerReady = false
+                    log("Listener failed: \(error). Restarting automatically.")
+                    self.listener?.cancel()
+                    self.listener = nil
+                    self.scheduleListenerRestart()
+                default:
+                    break
+                }
             }
         }
         listener.newConnectionHandler = { [weak self] connection in
@@ -140,8 +158,16 @@ final class Server {
     func restart(key: Data) {
         let old = listener
         listener = nil
-        shutdown()
+        listenerReady = false
+        listenerRestartWork?.cancel()
+        listenerRestartWork = nil
+        pending.forEach { $0.stop() }
+        pending = []
+        StreamSession.displayHold.drop()
+        session?.stop()
+        session = nil
         self.key = key
+        listenerBackoff.reset()
         guard let old else { startNewListener(); return }
         old.stateUpdateHandler = { [weak self] state in
             if case .cancelled = state { DispatchQueue.main.async { self?.startNewListener() } }
@@ -149,8 +175,53 @@ final class Server {
         old.cancel()
     }
 
+    private func scheduleListenerRestart(ifStillWaiting target: NWListener? = nil, after explicitDelay: TimeInterval? = nil) {
+        guard !shuttingDown else { return }
+        listenerRestartWork?.cancel()
+        let delay = explicitDelay ?? listenerBackoff.nextDelay()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.shuttingDown else { return }
+            if let target {
+                guard self.listener === target, !self.listenerReady else { return }
+                log("Listener stayed waiting. Restarting it now.")
+                self.listener?.cancel()
+                self.listener = nil
+            }
+            self.startNewListener()
+        }
+        listenerRestartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Ensures the listener is running after macOS wakes or the Thunderbolt Bridge returns.
+    func ensureListenerHealthy(reason: String) {
+        guard !shuttingDown else { return }
+        guard listener == nil || !listenerReady else { return }
+        log("Checking listener after \(reason): restarting.")
+        listenerBackoff.reset()
+        listener?.cancel()
+        listener = nil
+        startNewListener()
+    }
+
+    /// Releases any active or held virtual display before macOS sleeps, preventing ghost displays after wake.
+    func prepareForSleep() {
+        pending.forEach { $0.stop() }
+        pending = []
+        StreamSession.displayHold.drop()
+        if let active = session {
+            log("Closing active stream before sleep so the virtual display is released cleanly.")
+            session = nil
+            active.stop()
+        }
+    }
+
     private func startNewListener() {
-        do { try start() } catch { log("Could not start listener with the new key: \(error)") }
+        guard !shuttingDown else { return }
+        do { try start() } catch {
+            log("Could not start listener: \(error). Retrying automatically.")
+            scheduleListenerRestart()
+        }
     }
 
     /// Drops the iMac and refuses it until `resume`, because the client would reconnect within a second.
@@ -182,6 +253,10 @@ final class Server {
     /// Stops everything. `then` runs once the virtual display has really been removed (or after 4 seconds),
     /// because exiting first can leave macOS holding the display for minutes.
     func shutdown(then: @escaping () -> Void = {}) {
+        shuttingDown = true
+        listenerRestartWork?.cancel()
+        listenerRestartWork = nil
+        listenerReady = false
         pending.forEach { $0.stop() }
         pending = []
         listener?.cancel()
@@ -223,6 +298,9 @@ app.setActivationPolicy(.accessory)
 
 let serverState = ServerState()
 let server = Server(options: options, key: pairingKey, state: serverState)
+PowerLog.onWillSleep = { server.prepareForSleep() }
+PowerLog.onDidWake = { server.ensureListenerHealthy(reason: "wake") }
+PowerLog.onBridgeCameUp = { server.ensureListenerHealthy(reason: "Thunderbolt Bridge came up") }
 PowerLog.start()
 WakeSender.shared.state = serverState
 WakeSender.shared.start()

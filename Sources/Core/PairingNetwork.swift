@@ -50,6 +50,11 @@ final class PairingHost {
         guard let number = NWEndpoint.Port(rawValue: port) else { throw ProtocolError.badVersion }
         let listener = try NWListener(using: .tcp, on: number)
         if advertise { listener.service = NWListener.Service(name: Host.current().localizedName ?? "MacBook", type: pairServiceType) }
+        listener.stateUpdateHandler = { [weak self] state in
+            if case .failed(let error) = state {
+                self?.queue.async { self?.finish(.failed("Could not listen for pairing: \(error)")) }
+            }
+        }
         listener.newConnectionHandler = { [weak self] connection in self?.queue.async { self?.accept(connection) } }
         listener.start(queue: queue)
         self.listener = listener

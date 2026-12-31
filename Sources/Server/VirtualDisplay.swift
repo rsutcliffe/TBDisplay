@@ -9,6 +9,8 @@ final class VirtualDisplay {
     private var display: CGVirtualDisplay?
     let pixelWidth: Int
     let pixelHeight: Int
+    /// Called on the main thread if macOS unexpectedly removes the virtual display while it is still active.
+    var onTerminated: (() -> Void)?
 
     var displayID: CGDirectDisplayID { display?.displayID ?? kCGNullDirectDisplay }
 
@@ -28,8 +30,10 @@ final class VirtualDisplay {
         descriptor.vendorID = 0x7462   // arbitrary, not a real vendor
         descriptor.productID = 0x6470
         descriptor.serialNum = 0x0001
+        var weakBox: (() -> Void)?
         descriptor.terminationHandler = { _, _ in
             log("macOS removed the virtual display")
+            weakBox?()
         }
 
         guard let display = CGVirtualDisplay(descriptor: descriptor) else {
@@ -50,6 +54,11 @@ final class VirtualDisplay {
             return nil
         }
         self.display = display
+        weakBox = { [weak self] in
+            guard let self, self.display != nil else { return }
+            self.display = nil
+            self.onTerminated?()
+        }
     }
 
     /// Picks the mode whose backing store is the full panel resolution and whose
@@ -117,10 +126,14 @@ final class VirtualDisplay {
     func saveArrangement() {
         guard let builtIn = Self.builtInID, display != nil else { return }
         let mine = CGDisplayBounds(displayID), base = CGDisplayBounds(builtIn)
+        // Do not overwrite layout.json with bogus zero bounds if macOS already tore down the display.
+        guard !mine.isEmpty, !base.isEmpty else { return }
         let moved = LayoutMath.offset(of: mine, from: base)
         let offset = ["dx": moved.x, "dy": moved.y]
         try? FileManager.default.createDirectory(at: Self.layoutFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(offset).write(to: Self.layoutFile)
+        if let data = try? JSONEncoder().encode(offset) {
+            try? data.write(to: Self.layoutFile, options: .atomic)
+        }
         log("Saved display position \(Int(offset["dx"]!)),\(Int(offset["dy"]!)) relative to the MacBook screen")
     }
 

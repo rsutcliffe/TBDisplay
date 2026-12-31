@@ -39,8 +39,20 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     // Pipeline state, only touched on `queue`
     private var started = false
     private var closed = false
+    private let closedLock = NSLock()
+    private var _isClosed = false
+    private var isClosed: Bool {
+        closedLock.lock(); defer { closedLock.unlock() }
+        return _isClosed
+    }
     private var ending = false      // the person chose Disconnect, so the display goes at once
     private var encoder: HEVCEncoder?
+    private var encoderHealth = EncoderHealth()
+    private var encoderGeneration = 0
+    private var encoderWidth = 0, encoderHeight = 0, encoderFPS = 60
+    private var watchdog = PipelineWatchdog()
+    private var encodingCount = 0
+    private var sendingCount = 0
     private var stream: SCStream?
     private var inFlight = 0
     private var recorder: StreamRecorder?       // nil unless --record was given
@@ -191,9 +203,13 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 log("Bad hello: \(error)")
                 close()
             }
+        case .heartbeat:
+            watchdog.markClientHeartbeat(at: Date())
         case .keyframeRequest:
+            watchdog.markClientActivity(at: Date())
             encoder?.forceKeyframe = true
         case .input:
+            watchdog.markClientActivity(at: Date())
             guard started, let event = try? InputEvent.decode(payload) else { return }
             guard state.allowInput else {
                 if !inputRefusedLogged {
@@ -295,6 +311,7 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let width = Int(hello.pixelWidth), height = Int(hello.pixelHeight)
         let scale = Int(max(hello.scale, 1))
         let fps = min(options.fps, Int(max(hello.refreshRate, 30)))
+        encoderWidth = width; encoderHeight = height; encoderFPS = fps
 
         do {
             encoder = try HEVCEncoder(width: width, height: height, fps: fps, bitrate: options.bitrate)
@@ -336,6 +353,13 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Main thread. Waits for the new display's modes, then starts capturing it.
     private func continuePipeline(display: VirtualDisplay, width: Int, height: Int, fps: Int, scale: Int) {
+        display.onTerminated = { [weak self] in
+            self?.queue.async {
+                guard let self, !self.closed else { return }
+                log("Closing session because macOS removed the virtual display.")
+                self.close()
+            }
+        }
         let displayID = display.displayID
         queue.async { self.virtualDisplayID = displayID }
         let begin = {
@@ -355,6 +379,7 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // The new display takes a moment to appear in ScreenCaptureKit.
         var scDisplay: SCDisplay?
         for _ in 0..<40 {
+            if isClosed { return }
             if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
                let match = content.displays.first(where: { $0.displayID == displayID }) {
                 scDisplay = match
@@ -362,6 +387,7 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
         }
+        if isClosed { return }
         guard let scDisplay else {
             log("The virtual display never appeared for capture. Check Screen Recording permission for Terminal.")
             queue.async { self.close() }
@@ -424,30 +450,58 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             return
         }
         inFlight += 1
+        encodingCount += 1
+        let gen = encoderGeneration
+        watchdog.markEncodeStarted(at: Date())
         let encodeStart = DispatchTime.now()
         let captureSeconds = pts.seconds
         func sinceCaptureMs() -> Double { (CMClockGetTime(CMClockGetHostTimeClock()).seconds - captureSeconds) * 1000 }
         ageStats.add(sinceCaptureMs())
-        encoder.encode(pixelBuffer, pts: pts) { [weak self] frame in
+        encoder.encode(pixelBuffer, pts: pts) { [weak self, weak encoder] frame in
             guard let self else { return }
             let sendStart = DispatchTime.now()
             let encodeMs = Double(sendStart.uptimeNanoseconds - encodeStart.uptimeNanoseconds) / 1e6
-            guard let frame else {
-                self.queue.async { self.frameFinished() }
-                return
-            }
-            var message = Data()
-            if let config = frame.config {
-                message.append(frameMessage(.videoConfig, config.encode()))
-            }
-            var payload = VideoFrameHeader(isKeyframe: frame.isKeyframe, ptsMicros: frame.ptsMicros).encode()
-            payload.append(frame.data)
-            message.append(frameMessage(.videoFrame, payload))
-            let size = message.count
-            self.connection.send(content: message, completion: .contentProcessed { [weak self] error in
-                guard let self else { return }
-                self.queue.async {
-                    if error == nil {
+            self.queue.async { [weak self] in
+                guard let self, !self.closed, gen == self.encoderGeneration else { return }
+                self.encodingCount = max(0, self.encodingCount - 1)
+                self.watchdog.markEncodeCompleted(remainingEncoding: self.encodingCount, at: Date())
+                guard let frame else {
+                    let status = encoder?.lastErrorStatus ?? 0
+                    let action = self.encoderHealth.recordFailure(status: status)
+                    self.frameFinished()
+                    switch action {
+                    case .keepGoing: break
+                    case .recreate: self.recreateEncoder(reason: "encode failure (\(status))")
+                    case .abortSession:
+                        log("Hardware encoder failed repeatedly. Closing session so the iMac can reconnect.")
+                        self.close(keepDisplay: true)
+                    }
+                    return
+                }
+                self.encoderHealth.recordSuccess()
+                var message = Data()
+                if let config = frame.config {
+                    message.append(frameMessage(.videoConfig, config.encode()))
+                }
+                var payload = VideoFrameHeader(isKeyframe: frame.isKeyframe, ptsMicros: frame.ptsMicros).encode()
+                payload.append(frame.data)
+                message.append(frameMessage(.videoFrame, payload))
+                let size = message.count
+                self.sendingCount += 1
+                self.watchdog.markSendStarted(at: Date())
+                self.connection.send(content: message, completion: .contentProcessed { [weak self] error in
+                    guard let self else { return }
+                    self.queue.async {
+                        guard !self.closed else { return }
+                        if gen == self.encoderGeneration {
+                            self.sendingCount = max(0, self.sendingCount - 1)
+                            self.watchdog.markSendCompleted(remainingSending: self.sendingCount, at: Date())
+                        }
+                        if let error {
+                            log("Send failed: \(error)")
+                            self.close(keepDisplay: true)
+                            return
+                        }
                         let sendMs = Double(DispatchTime.now().uptimeNanoseconds - sendStart.uptimeNanoseconds) / 1e6
                         self.totalStats.add(sinceCaptureMs())
                         self.recordIfWanted(frame)
@@ -456,10 +510,36 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                         self.secFrames += 1; self.secEncodeMs += encodeMs; self.secSendMs += sendMs; self.secTimed += 1
                         // Keyframes are many times larger than other frames, so one would read as a slow link.
                         if !frame.isKeyframe { self.winSendMs += sendMs; self.winFrames += 1; self.winBytes += size }
+                        if gen == self.encoderGeneration { self.frameFinished() }
                     }
-                    self.frameFinished()
-                }
-            })
+                })
+            }
+        }
+    }
+
+    /// Rebuilds the hardware encoder in place after a fatal VideoToolbox error or stall (for example after GPU reset).
+    private func recreateEncoder(reason: String) {
+        guard !closed, encoderWidth > 0, encoderHeight > 0 else { return }
+        log("Recreating HEVC encoder after \(reason)…")
+        encoder?.invalidate()
+        encoder = nil
+        encoderGeneration += 1
+        inFlight = 0
+        encodingCount = 0
+        sendingCount = 0
+        watchdog.resetMediaTimers()
+        let bitrate = options.adaptBitrate ? controller.current : options.bitrate
+        do {
+            let fresh = try HEVCEncoder(width: encoderWidth, height: encoderHeight, fps: encoderFPS, bitrate: bitrate)
+            fresh.forceKeyframe = true
+            encoder = fresh
+            if let waiting = parked {
+                parked = nil
+                submit(waiting.0, waiting.1)
+            }
+        } catch {
+            log("Could not recreate HEVC encoder: \(error.localizedDescription). Closing session.")
+            close(keepDisplay: true)
         }
     }
 
@@ -547,7 +627,42 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 
     private func everySecond() {
-        connection.send(content: frameMessage(.heartbeat, Data()), completion: .idempotent)
+        let now = Date()
+        switch watchdog.check(now: now) {
+        case .healthy:
+            break
+        case .encoderStalled:
+            switch encoderHealth.recordStall(now: now) {
+            case .recreate:
+                recreateEncoder(reason: "encoder stall")
+            case .abortSession, .keepGoing:
+                log("Encoder stalled repeatedly. Closing session so the iMac can reconnect.")
+                close(keepDisplay: true)
+                return
+            }
+        case .socketStalled:
+            log("The connection stalled while sending data. Closing the session so the iMac can reconnect.")
+            close(keepDisplay: true)
+            return
+        case .clientSilent:
+            log("No heartbeat from the iMac for \(Int(watchdog.clientSilenceTimeout)) seconds. Closing the session.")
+            close(keepDisplay: true)
+            return
+        }
+
+        watchdog.markHeartbeatSent(at: now)
+        connection.send(content: frameMessage(.heartbeat, Data()), completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                guard !self.closed else { return }
+                if let error {
+                    log("Heartbeat send failed: \(error)")
+                    self.close(keepDisplay: true)
+                } else {
+                    self.watchdog.markHeartbeatAcknowledged()
+                }
+            }
+        })
         inputThisSecond = 0
         let n = Double(max(secTimed, 1))
         state.stats = StreamStats(connected: true, width: Int(hello?.pixelWidth ?? 0), height: Int(hello?.pixelHeight ?? 0),
@@ -606,6 +721,7 @@ final class StreamSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private func close(keepDisplay: Bool = false) {
         guard !closed else { return }
         closed = true
+        closedLock.lock(); _isClosed = true; closedLock.unlock()
         DispatchQueue.main.async { self.mainClosed = true }
         if started {
             releaseInput()

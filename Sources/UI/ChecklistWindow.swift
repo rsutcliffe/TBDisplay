@@ -12,12 +12,7 @@ enum ChecklistStateReader {
         state.accessibility = AXIsProcessTrusted()
         state.keyPresent = PairingKey.hasAny()
         state.everConnected = Prefs.defaults.bool(forKey: Prefs.everConnected)
-        let bridge = DiagnosticsRunner.output(of: "/sbin/ifconfig", ["bridge0"], timeout: 3)
-        switch Diagnostics.bridge(bridge).first?.level {
-        case .ok?: state.linkUp = true
-        case .problem?: state.linkUp = false
-        default: state.linkUp = nil
-        }
+        state.linkUp = PowerLog.bridgeStatus()
         return state
     }
 }

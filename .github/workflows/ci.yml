@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build-and-test:
-    runs-on: macos-26
+    runs-on: orch-mac
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

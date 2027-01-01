@@ -24,7 +24,10 @@ The iMac appears in System Settings, Displays, as "iMac via Thunderbolt". It is 
 - Encrypts the link (TLS 1.2, ECDHE-PSK with ChaCha20-Poly1305) with a pairing key shared by the two Macs.
 - Pairs without copying files: the MacBook and the iMac each show a six-digit code, and you confirm they match.
 - Accepts connections only over the Thunderbolt Bridge (`bridge0`) unless you choose another way in **Connect over**: Wi-Fi or Ethernet (a wired adapter, which includes a USB network link between the Macs). Set the same choice on both Macs. If they differ, the iMac window says which one the MacBook accepts.
-- Optionally forwards the iMac's keyboard and mouse to the MacBook (switched on from the server's menu bar item).
+- Optionally forwards the iMac's keyboard and mouse to the MacBook. Tick "Control the MacBook with this keyboard and mouse" on the iMac and allow it in the MacBook's menu bar item. Control-Option-Command-Q quits the iMac app.
+- Hides the iMac's own pointer over the picture.
+- Rides out short drops. The MacBook keeps the extra display for 10 seconds after a connection is lost, so windows are not moved back to the MacBook screen. **Disconnect** removes it at once.
+- Recovers by itself. The apps retry with a short back-off, the MacBook restarts a failed listener or a stalled video encoder or session, and the iMac clears a stuck video layer.
 - Wakes a sleeping iMac from the MacBook (see below).
 - Leaves sound alone. Audio stays on the MacBook.
 
@@ -39,6 +42,10 @@ To repeat the measurement, open `Tests/latency_clock.html` in two browser window
 - Both Macs: Apple silicon, macOS 14 or later.
 - A Thunderbolt or USB4 cable between them (a charging cable is not enough).
 - Xcode command line tools, to build from source.
+
+## Install
+
+Download the notarised disk image from the [latest release](https://github.com/rsutcliffe/TBDisplay/releases/latest). Drag **TBDisplay Server** to Applications on the MacBook and **TBDisplay Client** to Applications on the iMac. Update both Macs together.
 
 ## Build and run
 
@@ -83,7 +90,7 @@ Press **Check connection...** in the iMac window. The iMac really tries to reach
 
 On the MacBook, the same button shows what the MacBook knows: whether it is paused, which connection it accepts, and whether an iMac has ever connected. Choosing **Disconnect** in the MacBook's menu pauses it until you choose **Allow connections**. While it is paused it tells any iMac that asks, so the iMac window says so. `tbdisplay-client --check` prints the iMac's report in Terminal.
 
-If the Thunderbolt link will not form, run `Scripts/tb-recover.sh` on the MacBook. It reads both Macs over SSH, tries a few software steps in order (cycle the bridge interfaces, switch the Thunderbolt Bridge service off and on, and with `--include-sleep` a sleep and wake of the iMac), and logs which one, if any, brought the link back in `~/Library/Logs/TBDisplay/recover.log`. None of this is documented by Apple. Cutting the iMac's power for 30 seconds is the only fix known to work so far.
+If the Thunderbolt link will not form, run `Scripts/tb-recover.sh` on the MacBook. It reads both Macs over SSH, tries a few software steps in order (cycle the bridge interfaces, switch the Thunderbolt Bridge service off and on, and with `--include-sleep` a sleep and wake of the iMac), and logs which one, if any, brought the link back in `~/Library/Logs/TBDisplay/recover.log`. It looks for the iMac as `iMac.local`; if yours has another name, add `--imac NAME.local`. None of this is documented by Apple. Cutting the iMac's power for 30 seconds is the only fix known to work so far.
 
 ## Updates
 
